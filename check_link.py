@@ -2,8 +2,9 @@ import os
 import re
 import requests
 
-BOT_TOKEN = os.environ.get("9088038999:AAHJE8rbr--Ho8YTqQQ7_uNCqjQak-6kyb4")
-CHAT_ID = os.environ.get("7926748519")
+BOT_TOKEN = os.environ.get("9088038999:AAEPTPECHSngFAIoFHNpkqDrg6O6zymRZiE
+", "").strip()
+CHAT_ID = os.environ.get("7926748519", "").strip()
 TARGET_URL = "https://link999.win/FV5pj"
 
 HEADERS = {
@@ -16,35 +17,43 @@ HEADERS = {
 
 
 def send_telegram(msg: str):
-  if not BOT_TOKEN or not CHAT_ID:
-    print("Thiếu BOT_TOKEN hoặc CHAT_ID")
-    return
-  url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-  r = requests.post(url, json={"chat_id": CHAT_ID, "text": msg}, timeout=10)
-  print("Telegram status:", r.status_code)
+    if not BOT_TOKEN or not CHAT_ID:
+        print("Thieu BOT_TOKEN hoac CHAT_ID")
+        return
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    r = requests.post(
+        url,
+        json={"chat_id": CHAT_ID, "text": msg, "disable_web_page_preview": False},
+        timeout=10,
+    )
+    print("Telegram status:", r.status_code, r.text)
 
 
 def main():
-  session = requests.Session()
-  resp = session.get(
-      TARGET_URL, headers=HEADERS, timeout=15, allow_redirects=True
-  )
+    session = requests.Session()
+    resp = session.get(
+        TARGET_URL, headers=HEADERS, timeout=15, allow_redirects=True
+    )
 
-  found = set()
-  for h in resp.history:
-    if "linkhuongdan.online" in h.url:
-      found.add(h.url)
-  if "linkhuongdan.online" in resp.url:
-    found.add(resp.url)
+    found = set()
+    for h in resp.history:
+        if "linkhuongdan.online" in h.url:
+            found.add(h.url)
+    if "linkhuongdan.online" in resp.url:
+        found.add(resp.url)
 
-  for u in re.findall(r'https?://[^\s"\'<>]+', resp.text):
-    if "linkhuongdan.online" in u:
-      found.add(u)
+    for u in re.findall(r'https?://[^\s"\'<>]+', resp.text):
+        if "linkhuongdan.online" in u:
+            found.add(u)
 
-  print("Status:", resp.status_code, "| Final URL:", resp.url, "| Found:", found)
-  for link in found:
-    send_telegram(f"🎯 Thấy link nè:\n{link}")
+    print("Status:", resp.status_code, "| Final URL:", resp.url, "| Found:", found)
+
+    if found:
+        for link in found:
+            send_telegram(f"🎯 Thấy link nè:\n{link}")
+    else:
+        print("Lan nay chua thay link linkhuongdan.online nao.")
 
 
 if __name__ == "__main__":
-  main()
+    main()
