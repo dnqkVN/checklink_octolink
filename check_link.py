@@ -1,4 +1,3 @@
-import hashlib
 import html
 import json
 import os
@@ -15,14 +14,18 @@ DEFAULT_URL = "https://link999.win/FV5pj"
 TARGET_KEYWORD = "linkhuongdan.online"
 
 LINKS_FILE = "links.json"
-SCAN_INTERVAL = 200  # 2 phut moi lan tu quet ngam
+SCAN_INTERVAL = 120  # 2 phut moi lan tu quet ngam
 
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36"
         " (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
     ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Upgrade-Insecure-Requests": "1",
 }
 
 START_TIME = time.time()
@@ -30,7 +33,7 @@ STATE_LOCK = threading.Lock()
 TG_SESSION_LOCK = threading.Lock()
 SCAN_COUNT = 0
 LAST_SCAN_AT = "Chưa quét"
-LAST_SNAPSHOTS = {}
+LAST_FOUND_MAP = {}  # url -> tuple(sorted found urls)
 TG_SESSION = None
 
 MENU_KEYBOARD = {
@@ -146,14 +149,17 @@ def extract_candidate_urls(text: str, base_url: str) -> set[str]:
 
     unescaped = html.unescape(text)
 
+    # 1. URL truc tiep
     for raw in re.findall(r'https?://[^\s"\'<>\\)\]]+', unescaped):
         candidates.add(raw.rstrip(".,;)"))
 
+    # 2. URL bi escape dau cheo \/ trong JSON / JS
     for raw in re.findall(r'https?:\\/\\/[^\s"\'<>\\)\]]+', unescaped):
         candidates.add(raw.replace("\\/", "/").rstrip(".,;)"))
 
+    # 3. Meta refresh hoac redirect trong JS
     for m in re.findall(
-        r'(?:url=|location(?:\.href)?\s*=\s*|window\.open\()\s*["\']?([^"\'\s;>)]+)',
+        r'(?:url=|location(?:\.href)?\s*=\s*|location\.replace\(|window\.open\()\s*["\']?([^"\'\s;>)]+)',
         unescaped,
         flags=re.IGNORECASE,
     ):
@@ -161,12 +167,13 @@ def extract_candidate_urls(text: str, base_url: str) -> set[str]:
         if full.startswith("http"):
             candidates.add(full)
 
+    # 4. Kiem tra tham so redirect/url/link ben trong URL
     extra = set()
     for u in list(candidates):
         parsed = urllib.parse.urlparse(u)
         qs = urllib.parse.parse_qs(parsed.query)
         for key, vals in qs.items():
-            if any(k in key.lower() for k in ("url", "link", "target", "to", "redirect", "dest", "go")):
+            if any(k in key.lower() for k in ("url", "link", "target", "to", "redirect", "dest", "go", "next")):
                 for v in vals:
                     dec = urllib.parse.unquote(v).strip()
                     if dec.startswith("http"):
@@ -182,39 +189,50 @@ def scan_single_url(url: str) -> dict:
     found = set()
     status = 0
     final_url = url
-    body_hash = ""
+    visited = set()
 
     try:
-        resp = session.get(url, headers=HEADERS, timeout=15, allow_redirects=True)
-        status = resp.status_code
-        final_url = resp.url
-        content = resp.text or ""
-        body_hash = hashlib.md5(content.encode("utf-8", errors="ignore")).hexdigest()
+        current = url
+        for step in range(3):  # Theo doi toi da 3 buoc meta-refresh / redirect lien tiep
+            if current in visited:
+                break
+            visited.add(current)
 
-        for h in resp.history:
-            if TARGET_KEYWORD in h.url:
-                found.add(h.url)
-        if TARGET_KEYWORD in resp.url:
-            found.add(resp.url)
+            req_headers = dict(HEADERS)
+            if step > 0:
+                req_headers["Referer"] = final_url
 
-        for cand in extract_candidate_urls(content, resp.url):
-            if TARGET_KEYWORD in cand:
-                found.add(cand)
+            resp = session.get(current, headers=req_headers, timeout=15, allow_redirects=True)
+            status = resp.status_code
+            final_url = resp.url
+            content = resp.text or ""
 
-        meta_match = re.search(
-            r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+content=["\']?[^"\']*url=([^"\'\s;>]+)',
-            content,
-            flags=re.IGNORECASE,
-        )
-        if meta_match:
+            for h in resp.history:
+                if TARGET_KEYWORD in h.url:
+                    found.add(h.url)
+            if TARGET_KEYWORD in resp.url:
+                found.add(resp.url)
+
+            for cand in extract_candidate_urls(content, resp.url):
+                if TARGET_KEYWORD in cand:
+                    found.add(cand)
+
+            # Neu da thay link muc tieu thi dung som
+            if found:
+                break
+
+            # Kiem tra meta refresh de di tiep buoc sau
+            meta_match = re.search(
+                r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+content=["\']?[^"\']*url=([^"\'\s;>]+)',
+                content,
+                flags=re.IGNORECASE,
+            )
+            if not meta_match:
+                break
             next_url = urllib.parse.urljoin(resp.url, html.unescape(meta_match.group(1)))
-            if next_url != resp.url:
-                r2 = session.get(next_url, headers=HEADERS, timeout=12, allow_redirects=True)
-                if TARGET_KEYWORD in r2.url:
-                    found.add(r2.url)
-                for cand in extract_candidate_urls(r2.text or "", r2.url):
-                    if TARGET_KEYWORD in cand:
-                        found.add(cand)
+            if next_url == resp.url or not next_url.startswith(("http://", "https://")):
+                break
+            current = next_url
 
     except Exception as e:
         return {
@@ -222,7 +240,6 @@ def scan_single_url(url: str) -> dict:
             "status": f"ERR({type(e).__name__})",
             "final_url": final_url,
             "found": [],
-            "hash": "",
         }
     finally:
         session.close()
@@ -232,11 +249,10 @@ def scan_single_url(url: str) -> dict:
         "status": status,
         "final_url": final_url,
         "found": sorted(found),
-        "hash": body_hash,
     }
 
 
-def run_all_scans(notify_on_change: bool = False, cid: str = None) -> list[dict]:
+def run_all_scans(notify_on_found: bool = False, cid: str = None) -> list[dict]:
     global SCAN_COUNT, LAST_SCAN_AT
     links = load_links()
     results = [scan_single_url(u) for u in links]
@@ -248,35 +264,17 @@ def run_all_scans(notify_on_change: bool = False, cid: str = None) -> list[dict]
 
         for item in results:
             u = item["url"]
-            prev = LAST_SNAPSHOTS.get(u)
-            curr_sig = (str(item["status"]), item["hash"], tuple(item["found"]))
-            prev_sig = (
-                (str(prev["status"]), prev["hash"], tuple(prev["found"]))
-                if prev
-                else None
-            )
-            LAST_SNAPSHOTS[u] = item
+            curr_found = tuple(item["found"])
+            prev_found = LAST_FOUND_MAP.get(u, ())
+            LAST_FOUND_MAP[u] = curr_found
 
-            if notify_on_change and prev_sig is not None and curr_sig != prev_sig:
-                if item["found"]:
-                    msg = (
-                        f"🎯 PHÁT HIỆN LINK MỤC TIÊU!\n"
-                        f"Nguồn: {u}\n"
-                        f"Đích: {item['final_url']}\n"
-                        f"Tìm thấy:\n" + "\n".join(item["found"])
-                    )
-                else:
-                    msg = (
-                        f"🔄 TRẠNG THÁI TRANG THAY ĐỔI!\n"
-                        f"Link: {u}\n"
-                        f"Status: {item['status']} | URL cuối: {item['final_url']}"
-                    )
-                send_tg(msg, cid=cid, with_menu=True)
-            elif notify_on_change and item["found"]:
+            # CHI thong bao khi THAT SU CO LINK NHIEM VU MOI (khong bao rac do doi hash HTML)
+            if notify_on_found and curr_found and curr_found != prev_found:
                 msg = (
-                    f"🎯 THẤY LINK MỤC TIÊU!\n"
+                    f"🎯 CÓ LINK NHIỆM VỤ MỚI!\n"
                     f"Nguồn: {u}\n"
-                    f"Tìm thấy:\n" + "\n".join(item["found"])
+                    f"Đích: {item['final_url']}\n"
+                    f"Link nhiệm vụ:\n" + "\n".join(curr_found)
                 )
                 send_tg(msg, cid=cid, with_menu=True)
 
@@ -287,12 +285,15 @@ def format_scan_report(results: list[dict]) -> str:
     lines = ["🔎 KẾT QUẢ QUÉT:"]
     for r in results:
         if r["found"]:
-            lines.append(f"✅ {r['url']} -> THẤY:\n" + "\n".join(f"   • {x}" for x in r["found"]))
+            lines.append(
+                f"🎯 {r['url']}\n"
+                f"   CÓ NHIỆM VỤ:\n" + "\n".join(f"   • {x}" for x in r["found"])
+            )
         else:
             lines.append(
                 f"▫️ {r['url']}\n"
                 f"   Status: {r['status']} | Final: {r['final_url']}\n"
-                f"   Chưa thấy {TARGET_KEYWORD}"
+                f"   Hết link / Chưa thấy {TARGET_KEYWORD}"
             )
     return "\n".join(lines)
 
@@ -367,11 +368,11 @@ def help_text() -> str:
 
 
 def background_watcher():
-    run_all_scans(notify_on_change=True)
+    run_all_scans(notify_on_found=True)
     while True:
         time.sleep(SCAN_INTERVAL)
         try:
-            run_all_scans(notify_on_change=True)
+            run_all_scans(notify_on_found=True)
         except Exception as e:
             print("Background scan error:", e)
 
@@ -387,7 +388,7 @@ def handle_text_command(raw_text: str, cid: str):
         send_tg("🏓 Pong! Bot đang chạy mượt.", cid=cid, with_menu=True)
 
     elif low in ("/check", "check", "/status", "🔍 check ngay"):
-        res = run_all_scans(notify_on_change=False)
+        res = run_all_scans(notify_on_found=False)
         send_tg(format_scan_report(res), cid=cid, with_menu=True)
 
     elif low in ("/list", "list", "📋 danh sách link"):
@@ -451,7 +452,6 @@ def main():
         print("Thieu BOT_TOKEN")
         return
 
-    # Khoi tao session sach ngay tu dau
     reset_tg_session()
     get_tg_session()
 
@@ -459,9 +459,9 @@ def main():
     t.start()
 
     offset = None
-    print("Bot live dang chay (da bat quan ly TG Session)...")
+    print("Bot live dang chay (da bat loc bao nhiem vu)...")
     if CHAT_ID:
-        send_tg("🟢 Bot đã khởi động! Gõ /help hoặc bấm menu bên dưới.", cid=CHAT_ID, with_menu=True)
+        send_tg("🟢 Bot đã cập nhật & khởi động! Chỉ báo khi có link nhiệm vụ mới.", cid=CHAT_ID, with_menu=True)
 
     try:
         while True:
