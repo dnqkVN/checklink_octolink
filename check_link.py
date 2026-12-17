@@ -3,507 +3,683 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import urllib.parse
+from datetime import datetime, timezone
+
 import requests
 
+# ============================================================
+# 1. CẤU HÌNH
+# ============================================================
 BOT_TOKEN = "9088038999:AAEPTPECHSngFAIoFHNpkqDrg6O6zymRZiE"
 CHAT_ID = "7926748519"
-DEFAULT_URL = "https://link999.win/FV5pj"
-TARGET_KEYWORD = "linkhuongdan.online"
 
-LINKS_FILE = "links.json"
-SCAN_INTERVAL = 120  # 2 phut moi lan tu quet ngam
+API_BASE = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/")
+SCAN_PERIOD = max(30, int(os.getenv("SCAN_PERIOD", "120")))
+TARGET_KEYWORD = os.getenv("TARGET_KEYWORD", "linkhuongdan.online")
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36"
-        " (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-    "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
-    "Cache-Control": "no-cache",
-    "Pragma": "no-cache",
-    "Upgrade-Insecure-Requests": "1",
-}
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LINKS_FILE = os.getenv("LINKS_FILE", os.path.join(BASE_DIR, "links.json"))
+STATE_FILE = os.getenv("STATE_FILE", os.path.join(BASE_DIR, "state.json"))
 
-START_TIME = time.time()
-STATE_LOCK = threading.Lock()
-TG_SESSION_LOCK = threading.Lock()
-SCAN_COUNT = 0
-LAST_SCAN_AT = "Chưa quét"
-LAST_FOUND_MAP = {}  # url -> tuple(sorted found urls)
-TG_SESSION = None
+DEFAULT_LINKS = ["https://link999.win/FV5pj"]
 
-MENU_KEYBOARD = {
+HTTP_TIMEOUT = 5
+MAX_MESSAGE = 3800
+
+UA = ("Mozilla/5.0 (Linux; Android 13; SM-A536E) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+
+START_TS = time.time()
+_lock = threading.RLock()
+
+STATS = {"scans": 0, "last_scan": 0, "found_total": 0, "errors": 0}
+
+KEY_MAIN = {
     "keyboard": [
-        [
+    [
             {"text": "🔍 Check ngay"},
             {"text": "🏓 Ping"},
+        ],
+        [
             {"text": "📋 Danh sách link"},
-        ]
+            {"text": "/Stats"},
+        ],
     ],
     "resize_keyboard": True,
 }
 
-
-def get_tg_session() -> requests.Session:
-    global TG_SESSION
-    with TG_SESSION_LOCK:
-        if TG_SESSION is None:
-            s = requests.Session()
-            s.headers.update({"Connection": "keep-alive"})
-            TG_SESSION = s
-        return TG_SESSION
+# ============================================================
+# 2. TIỆN ÍCH
+# ============================================================
+def log(*args):
+    print(datetime.now().strftime("[%H:%M:%S]"), *args, flush=True)
 
 
-def reset_tg_session():
-    global TG_SESSION
-    with TG_SESSION_LOCK:
-        if TG_SESSION is not None:
-            try:
-                TG_SESSION.close()
-            except Exception:
-                pass
-            TG_SESSION = None
+def now_ts():
+    return int(time.time())
 
 
-def is_connection_reset_error(exc: BaseException) -> bool:
-    cur = exc
-    seen = set()
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if isinstance(cur, (ConnectionResetError, requests.exceptions.ConnectionError)):
-            return True
-        if getattr(cur, "errno", None) == 104:
-            return True
-        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
-    return False
+def fmt_ts(ts):
+    if not ts:
+        return "chưa có"
+    return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().strftime("%d/%m/%Y %H:%M:%S")
 
 
-def load_links() -> list[str]:
-    if not os.path.exists(LINKS_FILE):
-        links = [DEFAULT_URL]
-        save_links(links)
-        return links
-    try:
-        with open(LINKS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, list):
-            cleaned = [u.strip() for u in data if isinstance(u, str) and u.strip()]
-            return cleaned if cleaned else [DEFAULT_URL]
-    except Exception:
-        pass
-    return [DEFAULT_URL]
-
-
-def save_links(links: list[str]):
-    unique = []
-    for u in links:
-        u = u.strip()
-        if u and u not in unique:
-            unique.append(u)
-    if not unique:
-        unique = [DEFAULT_URL]
-    with open(LINKS_FILE, "w", encoding="utf-8") as f:
-        json.dump(unique, f, ensure_ascii=False, indent=2)
-
-
-def send_tg(msg: str, cid: str = None, with_menu: bool = False):
-    target = (cid or CHAT_ID).strip()
-    if not BOT_TOKEN or not target:
-        return
-    payload = {
-        "chat_id": target,
-        "text": msg,
-        "disable_web_page_preview": False,
-    }
-    if with_menu:
-        payload["reply_markup"] = MENU_KEYBOARD
-
-    for attempt in range(2):
-        try:
-            sess = get_tg_session()
-            r = sess.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                json=payload,
-                timeout=12,
-            )
-            if r.status_code != 200:
-                print("TG send err:", r.status_code, r.text[:200])
-            return
-        except Exception as e:
-            reset_tg_session()
-            if attempt == 0 and is_connection_reset_error(e):
-                time.sleep(0.5)
-                continue
-            print("TG exception:", e)
-            return
-
-
-def extract_candidate_urls(text: str, base_url: str) -> set[str]:
-    candidates = set()
-    if not text:
-        return candidates
-
-    unescaped = html.unescape(text)
-
-    # 1. URL truc tiep
-    for raw in re.findall(r'https?://[^\s"\'<>\\)\]]+', unescaped):
-        candidates.add(raw.rstrip(".,;)"))
-
-    # 2. URL bi escape dau cheo \/ trong JSON / JS
-    for raw in re.findall(r'https?:\\/\\/[^\s"\'<>\\)\]]+', unescaped):
-        candidates.add(raw.replace("\\/", "/").rstrip(".,;)"))
-
-    # 3. Meta refresh hoac redirect trong JS
-    for m in re.findall(
-        r'(?:url=|location(?:\.href)?\s*=\s*|location\.replace\(|window\.open\()\s*["\']?([^"\'\s;>)]+)',
-        unescaped,
-        flags=re.IGNORECASE,
-    ):
-        full = urllib.parse.urljoin(base_url, m.strip())
-        if full.startswith("http"):
-            candidates.add(full)
-
-    # 4. Kiem tra tham so redirect/url/link ben trong URL
-    extra = set()
-    for u in list(candidates):
-        parsed = urllib.parse.urlparse(u)
-        qs = urllib.parse.parse_qs(parsed.query)
-        for key, vals in qs.items():
-            if any(k in key.lower() for k in ("url", "link", "target", "to", "redirect", "dest", "go", "next")):
-                for v in vals:
-                    dec = urllib.parse.unquote(v).strip()
-                    if dec.startswith("http"):
-                        extra.add(dec)
-                    elif TARGET_KEYWORD in dec:
-                        extra.add(dec)
-
-    return candidates | extra
-
-
-def scan_single_url(url: str) -> dict:
-    session = requests.Session()
-    found = set()
-    status = 0
-    final_url = url
-    visited = set()
-
-    try:
-        current = url
-        for step in range(3):  # Theo doi toi da 3 buoc meta-refresh / redirect lien tiep
-            if current in visited:
-                break
-            visited.add(current)
-
-            req_headers = dict(HEADERS)
-            if step > 0:
-                req_headers["Referer"] = final_url
-
-            resp = session.get(current, headers=req_headers, timeout=15, allow_redirects=True)
-            status = resp.status_code
-            final_url = resp.url
-            content = resp.text or ""
-
-            for h in resp.history:
-                if TARGET_KEYWORD in h.url:
-                    found.add(h.url)
-            if TARGET_KEYWORD in resp.url:
-                found.add(resp.url)
-
-            for cand in extract_candidate_urls(content, resp.url):
-                if TARGET_KEYWORD in cand:
-                    found.add(cand)
-
-            # Neu da thay link muc tieu thi dung som
-            if found:
-                break
-
-            # Kiem tra meta refresh de di tiep buoc sau
-            meta_match = re.search(
-                r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+content=["\']?[^"\']*url=([^"\'\s;>]+)',
-                content,
-                flags=re.IGNORECASE,
-            )
-            if not meta_match:
-                break
-            next_url = urllib.parse.urljoin(resp.url, html.unescape(meta_match.group(1)))
-            if next_url == resp.url or not next_url.startswith(("http://", "https://")):
-                break
-            current = next_url
-
-    except Exception as e:
-        return {
-            "url": url,
-            "status": f"ERR({type(e).__name__})",
-            "final_url": final_url,
-            "found": [],
-        }
-    finally:
-        session.close()
-
-    return {
-        "url": url,
-        "status": status,
-        "final_url": final_url,
-        "found": sorted(found),
-    }
-
-
-def run_all_scans(notify_on_found: bool = False, cid: str = None) -> list[dict]:
-    global SCAN_COUNT, LAST_SCAN_AT
-    links = load_links()
-    results = [scan_single_url(u) for u in links]
-
-    now_str = time.strftime("%H:%M:%S %d/%m", time.localtime())
-    with STATE_LOCK:
-        SCAN_COUNT += 1
-        LAST_SCAN_AT = now_str
-
-        for item in results:
-            u = item["url"]
-            curr_found = tuple(item["found"])
-            prev_found = LAST_FOUND_MAP.get(u, ())
-            LAST_FOUND_MAP[u] = curr_found
-
-            # CHI thong bao khi THAT SU CO LINK NHIEM VU MOI (khong bao rac do doi hash HTML)
-            if notify_on_found and curr_found and curr_found != prev_found:
-                msg = (
-                    f"🎯 CÓ LINK NHIỆM VỤ MỚI!\n"
-                    f"Nguồn: {u}\n"
-                    f"Đích: {item['final_url']}\n"
-                    f"Link nhiệm vụ:\n" + "\n".join(curr_found)
-                )
-                send_tg(msg, cid=cid, with_menu=True)
-
-    return results
-
-
-def format_scan_report(results: list[dict]) -> str:
-    lines = ["🔎 KẾT QUẢ QUÉT:"]
-    for r in results:
-        if r["found"]:
-            lines.append(
-                f"🎯 {r['url']}\n"
-                f"   CÓ NHIỆM VỤ:\n" + "\n".join(f"   • {x}" for x in r["found"])
-            )
-        else:
-            lines.append(
-                f"▫️ {r['url']}\n"
-                f"   Status: {r['status']} | Final: {r['final_url']}\n"
-                f"   Hết link / Chưa thấy {TARGET_KEYWORD}"
-            )
-    return "\n".join(lines)
-
-
-def format_uptime(seconds: float) -> str:
-    s = int(seconds)
-    days, s = divmod(s, 86400)
-    hours, s = divmod(s, 3600)
-    mins, secs = divmod(s, 60)
+def human_time(sec):
+    sec = int(sec)
+    d, sec = divmod(sec, 86400)
+    h, sec = divmod(sec, 3600)
+    m, s = divmod(sec, 60)
     parts = []
-    if days:
-        parts.append(f"{days}d")
-    if hours:
-        parts.append(f"{hours}h")
-    if mins:
-        parts.append(f"{mins}m")
-    parts.append(f"{secs}s")
+    if d:
+        parts.append(f"{d}d")
+    if h or d:
+        parts.append(f"{h}h")
+    if m or h or d:
+        parts.append(f"{m}m")
+    parts.append(f"{s}s")
     return " ".join(parts)
 
 
-def get_stats_text() -> str:
-    with STATE_LOCK:
-        cnt = SCAN_COUNT
-        last_at = LAST_SCAN_AT
-        links_total = len(load_links())
+def cut(text, limit=MAX_MESSAGE):
+    text = text or ""
+    return text if len(text) <= limit else text[:limit - 20] + "\n…(đã cắt bớt)"
 
-    up = format_uptime(time.time() - START_TIME)
+
+def norm_url(u):
+    """Chuẩn hoá URL: bỏ escape \\/, khoảng trắng, dấu câu cuối."""
+    if not u:
+        return ""
+    u = str(u).replace("\\/", "/").replace("\\u002F", "/").strip()
+    u = u.strip("\"'`<>()[] \t\r\n")
+    u = u.rstrip(".,;:!?)")
+    return u
+
+
+def host_of(u):
     try:
-        usage = shutil.disk_usage(".")
-        free_gb = usage.free / (1024 ** 3)
-        total_gb = usage.total / (1024 ** 3)
-        disk_info = f"{free_gb:.1f}GB trống / {total_gb:.1f}GB"
+        h = urllib.parse.urlparse(u).hostname or ""
+        return h.lower().lstrip("www.") if h.lower().startswith("www.") else h.lower()
     except Exception:
-        disk_info = "Không đọc được"
+        return ""
 
-    mem_info = "N/A"
-    if os.path.exists("/proc/meminfo"):
+
+def is_target(u):
+    h = host_of(u)
+    return TARGET_KEYWORD.lower() in h or TARGET_KEYWORD.lower() in str(u).lower()
+
+
+# ============================================================
+# 3. links.json — tự tạo, chống trùng, giữ thứ tự
+# ============================================================
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict) or isinstance(data, list):
+                return data
+    except Exception:
+        pass
+    return default
+
+
+def save_json(path, data):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        log("save_json lỗi:", e)
+        return False
+
+
+def load_links():
+    with _lock:
+        raw = load_json(LINKS_FILE, None)
+        links = []
+        if isinstance(raw, dict):
+            raw = raw.get("links", [])
+        if isinstance(raw, list):
+            for item in raw:
+                u = norm_url(item.get("url") if isinstance(item, dict) else item)
+                if u and u not in links:
+                    links.append(u)
+        for u in DEFAULT_LINKS:
+            if u not in links:
+                links.insert(0, u)
+        if not os.path.exists(LINKS_FILE):
+            save_json(LINKS_FILE, {"links": links})
+            log("Tạo mới", LINKS_FILE, "với", len(links), "link")
+        return links
+
+
+def save_links(links):
+    with _lock:
+        seen, out = set(), []
+        for u in links:
+            u = norm_url(u)
+            if u and u not in seen:
+                seen.add(u)
+                out.append(u)
+        save_json(LINKS_FILE, {"links": out})
+        return out
+
+
+def add_link(u):
+    u = norm_url(u)
+    if not u.startswith(("http://", "https://")):
+        return False, "URL phải bắt đầu bằng http:// hoặc https://"
+    with _lock:
+        links = load_links()
+        if u in links:
+            return False, "Link này đã có trong danh sách"
+        links.append(u)
+        save_links(links)
+    return True, f"Đã thêm:\n{u}"
+
+
+def del_link(key):
+    key = str(key).strip()
+    with _lock:
+        links = load_links()
+        if key.isdigit():
+            idx = int(key) - 1
+            if idx < 0 or idx >= len(links):
+                return False, f"Số thứ tự ngoài phạm vi (1…{len(links)})"
+            removed = links.pop(idx)
+            save_links(links)
+            return True, f"Đã xoá #{idx + 1}:\n{removed}"
+        u = norm_url(key)
+        if u in links:
+            links.remove(u)
+            save_links(links)
+            return True, f"Đã xoá:\n{u}"
+        return False, "Không tìm thấy link để xoá (dùng số thứ tự hoặc URL đầy đủ)"
+
+
+# ============================================================
+# 4. TRẠNG THÁI ĐÃ THÔNG BÁO
+# ============================================================
+def load_state():
+    st = load_json(STATE_FILE, {})
+    if not isinstance(st, dict):
+        st = {}
+    st.setdefault("notified", {})
+    return st
+
+
+def save_state(st):
+    save_json(STATE_FILE, st)
+
+
+# ============================================================
+# 5. TELEGRAM API
+# ============================================================
+def tg(method, payload=None, timeout=30):
+    url = f"{API_BASE}/bot{BOT_TOKEN}/{method}"
+    try:
+        r = requests.post(url, json=payload or {}, timeout=timeout)
+        return r.json()
+    except Exception as e:
+        log("tg lỗi", method, e)
+        return {"ok": False, "description": str(e)}
+
+
+def send(text, chat_id=None, kb=None):
+    payload = {
+        "chat_id": chat_id or CHAT_ID,
+        "text": cut(text),
+        "disable_web_page_preview": True,
+    }
+    if kb is not None:
+        payload["reply_markup"] = kb
+    res = tg("sendMessage", payload)
+    if not res.get("ok"):
+        log("sendMessage fail:", res.get("description"))
+    return res
+
+
+def get_updates(offset=None, timeout=25):
+    payload = {"timeout": timeout, "allowed_updates": ["message", "edited_message"]}
+    if offset:
+        payload["offset"] = offset
+    return tg("getUpdates", payload, timeout=timeout + 10)
+
+
+# ============================================================
+# 6. BÓC TÁCH URL TỪ RESPONSE
+# ============================================================
+RE_META = re.compile(
+    r'<meta[^>]+http-equiv\s*=\s*["\']?refresh["\']?[^>]*content\s*=\s*["\']([^"\']+)["\']',
+    re.I)
+RE_META2 = re.compile(
+    r'<meta[^>]+content\s*=\s*["\']([^"\']*url\s*=[^"\']+)["\'][^>]*http-equiv\s*=\s*["\']?refresh',
+    re.I)
+RE_LOCATION = re.compile(r'(?:location\s*\.\s*(?:href|replace|assign)\s*[=(]|window\.open\s*\()\s*["\']([^"\']+)', re.I)
+RE_RAW_URL = re.compile(r'https?:(?:\\?/){2}[^\s"\'<>()\\]+', re.I)
+RE_JS_URL = re.compile(r'["\'](https?:\\?/[^"\']{6,300})["\']', re.I)
+
+
+def urls_from_query(url):
+    """Bắt URL nằm trong tham số query (vd ?url=..., ?redirect=...)."""
+    out = []
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    except Exception:
+        return out
+    keys = ("url", "u", "link", "redirect", "redirect_url", "next", "goto",
+            "target", "dest", "destination", "return", "r", "to", "continue")
+    for k, vals in qs.items():
+        for v in vals:
+            v = norm_url(urllib.parse.unquote(v))
+            if v.startswith(("http://", "https://")):
+                out.append(v)
+            elif k.lower() in keys and "." in v:
+                out.append(v)
+    return out
+
+
+def candidates_from(resp, body):
+    """Gom mọi URL khả nghi từ response: history, final, meta refresh, JS, query."""
+    raw = []
+    for h in list(resp.history) + [resp]:
+        raw.append(h.headers.get("Location", ""))
+        raw.append(h.url)
+
+    text = body or ""
+    for m in RE_META.findall(text) + RE_META2.findall(text):
+        mm = re.search(r'url\s*=\s*([^;]+)', m, re.I)
+        if mm:
+            raw.append(mm.group(1))
+    for m in RE_LOCATION.findall(text):
+        raw.append(m)
+    # URL bị escape \/ hoặc trong chuỗi JS
+    for m in RE_RAW_URL.findall(text):
+        raw.append(m)
+    for m in RE_JS_URL.findall(text):
+        raw.append(m)
+
+    out = []
+    for item in raw:
+        u = norm_url(html.unescape(item))
+        if not u:
+            continue
+        if not u.startswith(("http://", "https://")):
+            if u.startswith("//"):
+                u = "https:" + u
+            else:
+                try:
+                    u = urllib.parse.urljoin(resp.url, u)
+                except Exception:
+                    continue
+        if not u.startswith(("http://", "https://")):
+            continue
+        out.append(u)
+        out.extend(urls_from_query(u))
+
+    seen, uniq = set(), []
+    for u in out:
+        if u not in seen:
+            seen.add(u)
+            uniq.append(u)
+    return uniq
+
+
+def extract_page_tokens(body):
+    """Bóc các 'token' hữu ích của trang: nonce, ajax_url, api key, id bài viết, form action."""
+    body = body or ""
+    found = {}
+
+    def put(k, v):
+        v = (v or "").strip()
+        if v and k not in found:
+            found[k] = v[:200]
+
+    for pat, name in (
+        (r'_wpnonce["\']?\s*[:=]\s*["\']([a-z0-9]+)', "wpnonce"),
+        (r'nonce["\']?\s*[:=]\s*["\']([a-zA-Z0-9]+)', "nonce"),
+        (r'admin-ajax\.php', "admin_ajax"),
+        (r'ajaxurl["\']?\s*[:=]\s*["\']([^"\']+)', "ajax_url"),
+        (r'(?:api[_-]?key|apikey|access[_-]?token|token)["\']?\s*[:=]\s*["\']([^"\']{6,120})', "api_token"),
+        (r'wp-json/wp/v2/posts/(\d+)', "post_id"),
+        (r'<form[^>]+action=["\']([^"\']+)["\']', "form_action"),
+        (r'data-(?:token|key|nonce)=["\']([^"\']+)', "data_attr_token"),
+    ):
+        m = re.search(pat, body, re.I)
+        if m:
+            put(name, m.group(1) if m.groups() else "có")
+    return found
+
+
+# ============================================================
+# 7. QUÉT 1 LINK
+# ============================================================
+def scan_url(url):
+    """
+    Trả về dict: {url, ok, status, final, found:[...], tokens:{}, error, tried:[]}
+    Session riêng cho mỗi lần quét, đóng trong finally.
+    """
+    result = {"url": url, "ok": False, "status": 0, "final": "", "found": [],
+              "tokens": {}, "error": "", "tried": []}
+    sess = requests.Session()
+    try:
+        sess.headers.update({
+            "User-Agent": UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+            "Upgrade-Insecure-Requests": "1",
+        })
+        resp = sess.get(url, allow_redirects=True, timeout=HTTP_TIMEOUT)
+        body = resp.text if resp.encoding else resp.content.decode("utf-8", "replace")
+        result.update({
+            "ok": True,
+            "status": resp.status_code,
+            "final": resp.url,
+            "tokens": extract_page_tokens(body),
+        })
+        cands = candidates_from(resp, body)
+        result["tried"] = cands[:40]
+        found = [u for u in cands if is_target(u)]
+        # khử trùng, giữ thứ tự
+        seen, out = set(), []
+        for u in found:
+            if u not in seen:
+                seen.add(u)
+                out.append(u)
+        result["found"] = out
+    except requests.exceptions.SSLError as e:
+        result["error"] = f"SSL: {e}"
+    except requests.exceptions.ConnectTimeout:
+        result["error"] = "Timeout kết nối"
+    except requests.exceptions.ReadTimeout:
+        result["error"] = "Timeout đọc dữ liệu"
+    except requests.exceptions.TooManyRedirects:
+        result["error"] = "Quá nhiều chuyển hướng"
+    except requests.exceptions.RequestException as e:
+        result["error"] = f"Lỗi request: {type(e).__name__}"
+    except Exception as e:
+        result["error"] = f"Lỗi khác: {e}"
+    finally:
         try:
-            mem = {}
-            with open("/proc/meminfo", "r", encoding="utf-8") as f:
-                for line in f:
-                    k, v = line.split(":", 1)
-                    mem[k.strip()] = int(v.strip().split()[0])
-            if "MemTotal" in mem and "MemAvailable" in mem:
-                avail_mb = mem["MemAvailable"] / 1024
-                total_mb = mem["MemTotal"] / 1024
-                mem_info = f"{avail_mb:.0f}MB trống / {total_mb:.0f}MB"
+            sess.close()
         except Exception:
             pass
-
-    return (
-        "📊 TRẠNG THÁI BOT\n"
-        f"• Uptime: {up}\n"
-        f"• Số lần đã quét: {cnt}\n"
-        f"• Quét gần nhất: {last_at}\n"
-        f"• Số link đang theo dõi: {links_total} (chu kỳ {SCAN_INTERVAL}s)\n"
-        f"• RAM: {mem_info}\n"
-        f"• Ổ đĩa: {disk_info}"
-    )
+    return result
 
 
-def help_text() -> str:
-    return (
-        "🤖 HƯỚNG DẪN LỆNH NHANH\n"
-        "• /check — Quét tất cả link ngay\n"
-        "• /ping — Kiểm tra bot sống\n"
-        "• /list — Xem danh sách link\n"
-        "• /addlink <url> — Thêm link cần canh\n"
-        "• /dellink <url hoặc số thứ tự> — Xóa link\n"
-        "• /stats — Xem uptime, lượt quét & máy"
-    )
+def scan_all():
+    links = load_links()
+    results = []
+    for u in links:
+        r = scan_url(u)
+        results.append(r)
+        STATS["scans"] += 1
+        if r["found"]:
+            STATS["found_total"] += len(r["found"])
+        if r["error"]:
+            STATS["errors"] += 1
+        time.sleep(1.0)
+    STATS["last_scan"] = now_ts()
+    return results
 
 
-def background_watcher():
-    run_all_scans(notify_on_found=True)
-    while True:
-        time.sleep(SCAN_INTERVAL)
+# ============================================================
+# 8. BÁO CÁO
+# ============================================================
+def report(results, title="🔍 Kết quả kiểm tra"):
+    lines = [f"{title} ({len(results)} link) — {datetime.now().strftime('%H:%M:%S')}", ""]
+    for i, r in enumerate(results, 1):
+        lines.append(f"{i}) {r['url']}")
+        if not r["ok"]:
+            lines.append(f"   ❌ {r['error'] or 'không lấy được dữ liệu'}")
+            lines.append("")
+            continue
+        if r["found"]:
+            lines.append(f"   ✅ Thấy {len(r['found'])} link đích:")
+            for f in r["found"][:8]:
+                lines.append(f"   • {f}")
+            if len(r["found"]) > 8:
+                lines.append(f"   … +{len(r['found']) - 8} link nữa")
+        else:
+            lines.append(f"   Status: {r['status']} · Final: {r['final']}")
+            lines.append(f"   ⚠️ Chưa thấy {TARGET_KEYWORD} trong lần quét này")
+            lines.append("      (có thể do chuyển hướng bằng JS, captcha, hoặc trang đã hết lượt)")
+        if r["tokens"]:
+            tk = ", ".join(f"{k}={v}" for k, v in list(r["tokens"].items())[:4])
+            lines.append(f"   🔑 token: {tk}")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+def notify_new_findings(results):
+    """Chỉ gửi khi có link đích MỚI so với lần thông báo trước."""
+    st = load_state()
+    notified = st.get("notified", {})
+    changed = False
+    for r in results:
+        if not r["found"]:
+            continue
+        old = set(notified.get(r["url"], []))
+        new = [u for u in r["found"] if u not in old]
+        if not new:
+            continue
+        notified[r["url"]] = sorted(old | set(r["found"]))
+        changed = True
+        msg = [f"🚨 Phát hiện {len(new)} link {TARGET_KEYWORD} mới", ""]
+        msg.append(f"Từ: {r['url']}")
+        msg.append(f"Status: {r['status']} · Final: {r['final']}")
+        msg.append("")
+        for u in new[:10]:
+            msg.append(f"• {u}")
+        if len(new) > 10:
+            msg.append(f"… +{len(new) - 10} link nữa")
+        msg.append("")
+        msg.append(f"🕒 {fmt_ts(now_ts())}")
+        send("\n".join(msg), kb=KEY_MAIN)
+        log("Đã thông báo", len(new), "link mới từ", r["url"])
+        time.sleep(1.0)
+    if changed:
+        st["notified"] = notified
+        save_state(st)
+
+
+def stats_text():
+    up = time.time() - START_TS
+    links = load_links()
+    mem = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                k, _, rest = line.partition(":")
+                mem[k.strip()] = rest.strip()
+    except Exception:
+        pass
+
+    def mb(key):
         try:
-            run_all_scans(notify_on_found=True)
-        except Exception as e:
-            print("Background scan error:", e)
+            return int(mem.get(key, "0 kB").split()[0]) // 1024
+        except Exception:
+            return 0
 
-
-def handle_text_command(raw_text: str, cid: str):
-    text = raw_text.strip()
-    low = text.lower()
-
-    if low in ("/start", "/help", "help"):
-        send_tg(help_text(), cid=cid, with_menu=True)
-
-    elif low in ("/ping", "ping", "🏓 ping"):
-        send_tg("🏓 Pong! Bot đang chạy mượt.", cid=cid, with_menu=True)
-
-    elif low in ("/check", "check", "/status", "🔍 check ngay"):
-        res = run_all_scans(notify_on_found=False)
-        send_tg(format_scan_report(res), cid=cid, with_menu=True)
-
-    elif low in ("/list", "list", "📋 danh sách link"):
-        links = load_links()
-        body = "\n".join(f"{i+1}. {u}" for i, u in enumerate(links))
-        send_tg(f"📋 Danh sách link ({len(links)}):\n{body}", cid=cid, with_menu=True)
-
-    elif low.startswith("/addlink"):
-        parts = text.split(maxsplit=1)
-        if len(parts) < 2 or not parts[1].strip():
-            send_tg("Cú pháp: /addlink https://example.com", cid=cid, with_menu=True)
-            return
-        new_url = parts[1].strip()
-        if not new_url.startswith(("http://", "https://")):
-            new_url = "https://" + new_url
-        links = load_links()
-        if new_url in links:
-            send_tg(f"ℹ️ Link này đã có trong danh sách:\n{new_url}", cid=cid, with_menu=True)
-        else:
-            links.append(new_url)
-            save_links(links)
-            send_tg(f"✅ Đã thêm link:\n{new_url}", cid=cid, with_menu=True)
-
-    elif low.startswith("/dellink"):
-        parts = text.split(maxsplit=1)
-        if len(parts) < 2 or not parts[1].strip():
-            send_tg("Cú pháp: /dellink <số thứ tự hoặc url>", cid=cid, with_menu=True)
-            return
-        target = parts[1].strip()
-        links = load_links()
-        removed = None
-
-        if target.isdigit():
-            idx = int(target) - 1
-            if 0 <= idx < len(links):
-                removed = links.pop(idx)
-        else:
-            if target in links:
-                links.remove(target)
-                removed = target
-
-        if removed:
-            save_links(links)
-            send_tg(f"🗑️ Đã xóa link:\n{removed}", cid=cid, with_menu=True)
-        else:
-            send_tg("⚠️ Không tìm thấy link hoặc số thứ tự phù hợp. Gõ /list để xem.", cid=cid, with_menu=True)
-
-    elif low in ("/stats", "stats"):
-        send_tg(get_stats_text(), cid=cid, with_menu=True)
-
-    else:
-        send_tg(
-            "Dùng nút bên dưới hoặc gõ /help để xem danh sách lệnh nhé.",
-            cid=cid,
-            with_menu=True,
-        )
-
-
-def main():
-    if not BOT_TOKEN:
-        print("Thieu BOT_TOKEN")
-        return
-
-    reset_tg_session()
-    get_tg_session()
-
-    t = threading.Thread(target=background_watcher, daemon=True)
-    t.start()
-
-    offset = None
-    print("Bot live dang chay (da bat loc bao nhiem vu)...")
-    if CHAT_ID:
-        send_tg("🟢 Bot đã cập nhật & khởi động! Chỉ báo khi có link nhiệm vụ mới.", cid=CHAT_ID, with_menu=True)
+    free_mb, total_mb = mb("MemAvailable"), mb("MemTotal")
+    mem_str = f"{free_mb} MB trống / {total_mb} MB" if total_mb else "không đọc được /proc/meminfo"
 
     try:
-        while True:
-            try:
-                params = {"timeout": 10}
-                if offset is not None:
-                    params["offset"] = offset
+        du = shutil.disk_usage(BASE_DIR)
+        disk = f"{du.free // (1024 ** 3)} GB trống / {du.total // (1024 ** 3)} GB"
+    except Exception:
+        disk = "không đọc được"
 
-                sess = get_tg_session()
-                resp = sess.get(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
-                    params=params,
-                    timeout=15,
-                )
-                data = resp.json()
-                if not data.get("ok"):
-                    time.sleep(2)
+    return cut("\n".join([
+        "📊 Thống kê bot",
+        "",
+        f"⏱ Uptime: {human_time(up)}",
+        f"🔁 Tổng lượt quét: {STATS['scans']}",
+        f"🕒 Quét gần nhất: {fmt_ts(STATS['last_scan'])}",
+        f"🔗 Đang theo dõi: {len(links)} link",
+        f"⏳ Chu kỳ quét: {SCAN_PERIOD}s",
+        f"✅ Tổng link đích đã thấy: {STATS['found_total']}",
+        f"⚠️ Lỗi request: {STATS['errors']}",
+        f"🧠 RAM: {mem_str}",
+        f"💾 Ổ đĩa: {disk}",
+        f"🎯 Từ khoá: {TARGET_KEYWORD}",
+    ]))
+
+
+def list_text():
+    links = load_links()
+    if not links:
+        return "Danh sách trống."
+    lines = [f"📋 Danh sách link ({len(links)})", ""]
+    for i, u in enumerate(links, 1):
+        lines.append(f"{i}. {u}")
+    return "\n".join(lines)
+
+
+# ============================================================
+# 9. XỬ LÝ LỆNH
+# ============================================================
+HELP = """🤖 Bot giám sát link
+
+/check – quét ngay và báo cáo chi tiết
+/list – danh sách link đang theo dõi
+/addlink <url> – thêm link
+/dellink <số thứ tự|url> – xoá link
+/stats – uptime, số lượt quét, RAM, ổ đĩa
+/ping – kiểm tra bot sống
+/help – trợ giúp
+
+Chu kỳ quét nền: {period}s. Chỉ nhắn khi có link {target} MỚI.""".format(
+    period=SCAN_PERIOD, target=TARGET_KEYWORD)
+
+
+def handle_text(text, chat_id):
+    t = (text or "").strip()
+    low = t.lower()
+
+    if low in ("/start", "start"):
+        send("👋 Bot đã sẵn sàng.\n\n" + HELP, chat_id, KEY_MAIN)
+        return
+
+    if low in ("/help", "help"):
+        send(HELP, chat_id, KEY_MAIN)
+        return
+
+    if low in ("/ping", "ping", "🏓 ping"):
+        send(f"🏓 Pong!\nUptime: {human_time(time.time() - START_TS)}", chat_id, KEY_MAIN)
+        return
+
+    if low in ("/list", "📋 danh sách link", "danh sách link", "/links"):
+        send(list_text(), chat_id, KEY_MAIN)
+        return
+
+    if low in ("/stats", "stats", "/status"):
+        send(stats_text(), chat_id, KEY_MAIN)
+        return
+
+    if low in ("/check", "check", "🔍 check link", "check link", "/checknow"):
+        send("⏳ Đang quét " + str(len(load_links())) + " link…", chat_id)
+        results = scan_all()
+        send(report(results), chat_id, KEY_MAIN)
+        notify_new_findings(results)
+        return
+
+    if low.startswith("/addlink") or low.startswith("addlink"):
+        parts = t.split(None, 1)
+        if len(parts) < 2 or not norm_url(parts[1]):
+            send("Cú pháp: /addlink https://vidu.com/abc", chat_id, KEY_MAIN)
+            return
+        ok, msg = add_link(parts[1])
+        send(("✅ " if ok else "⚠️ ") + msg, chat_id, KEY_MAIN)
+        return
+
+    if low.startswith("/dellink") or low.startswith("dellink"):
+        parts = t.split(None, 1)
+        if len(parts) < 2:
+            send("Cú pháp: /dellink 2   hoặc   /dellink https://vidu.com/abc", chat_id, KEY_MAIN)
+            return
+        ok, msg = del_link(parts[1])
+        send(("✅ " if ok else "⚠️ ") + msg, chat_id, KEY_MAIN)
+        return
+
+    if t.startswith("/"):
+        send("Lệnh không rõ. Gõ /help", chat_id, KEY_MAIN)
+        return
+
+    send("Dùng các nút bên dưới hoặc /help.", chat_id, KEY_MAIN)
+
+
+# ============================================================
+# 10. QUÉT NỀN
+# ============================================================
+def background_watcher():
+    log(f"Watcher bắt đầu, chu kỳ {SCAN_PERIOD}s")
+    while True:
+        try:
+            results = scan_all()
+            log(f"Quét xong {len(results)} link, "
+                f"{sum(1 for r in results if r['found'])} link có đích")
+            notify_new_findings(results)
+        except Exception as e:
+            log("Watcher lỗi:", e)
+            STATS["errors"] += 1
+        time.sleep(SCAN_PERIOD)
+
+
+# ============================================================
+# 11. MAIN
+# ============================================================
+def main():
+    if not os.path.exists(LINKS_FILE):
+        save_links(DEFAULT_LINKS)
+        log("Đã tạo links.json với link mặc định")
+
+    me = tg("getMe", {})
+    if not me.get("ok"):
+        log("CẢNH BÁO: getMe thất bại —", me.get("description"),
+            "| kiểm tra BOT_TOKEN")
+
+    send(f"🤖 Bot online\nChu kỳ quét: {SCAN_PERIOD}s · Đang theo dõi "
+         f"{len(load_links())} link\nTừ khoá: {TARGET_KEYWORD}", kb=KEY_MAIN)
+
+    threading.Thread(target=background_watcher, daemon=True).start()
+
+    offset = None
+    while True:
+        try:
+            res = get_updates(offset)
+            if not res.get("ok"):
+                time.sleep(5)
+                continue
+            for upd in res.get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message") or upd.get("edited_message") or {}
+                text = msg.get("text", "")
+                chat_id = str((msg.get("chat") or {}).get("id", CHAT_ID))
+                if not text:
                     continue
-
-                for upd in data.get("result", []):
-                    offset = upd["update_id"] + 1
-                    msg = upd.get("message") or upd.get("edited_message") or {}
-                    cid = str(msg.get("chat", {}).get("id", ""))
-                    txt = msg.get("text") or ""
-                    if not txt.strip():
-                        continue
-                    if CHAT_ID and cid != CHAT_ID:
-                        continue
-                    handle_text_command(txt, cid)
-
-            except Exception as e:
-                if is_connection_reset_error(e):
-                    print("Connection reset detected -> lam moi TG Session...")
-                    reset_tg_session()
-                    time.sleep(1.5)
-                else:
-                    print("Poll error:", e)
-                    reset_tg_session()
-                    time.sleep(2)
-    finally:
-        reset_tg_session()
+                if str(chat_id) != str(CHAT_ID):
+                    send("Bot này chỉ phục vụ chủ sở hữu.", chat_id)
+                    continue
+                handle_text(text, chat_id)
+        except KeyboardInterrupt:
+            log("Dừng theo yêu cầu")
+            return
+        except Exception as e:
+            log("Polling lỗi:", e)
+            time.sleep(5)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)
