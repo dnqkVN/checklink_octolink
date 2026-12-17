@@ -113,7 +113,6 @@ def handle_chat_messages():
         sender_id = str(msg.get("chat", {}).get("id", ""))
         text = (msg.get("text") or "").strip()
 
-        # Chỉ phản hồi đúng CHAT_ID của bạn để người lạ không điều khiển bot
         if CHAT_ID and sender_id != CHAT_ID:
             continue
 
@@ -154,10 +153,8 @@ def handle_chat_messages():
 
 
 def main():
-    # 1. Đọc và phản hồi tin nhắn chat bạn gửi cho bot
     handle_chat_messages()
 
-    # 2. Quét định kỳ tự động và báo nếu bắt được link
     status, final_url, found = scan_target_link()
     print("Status:", status, "| Final URL:", final_url, "| Found:", found)
 
