@@ -2,8 +2,8 @@ import os
 import re
 import requests
 
-BOT_TOKEN = os.environ.get("9088038999:AAHJE8rbr--Ho8YTqQQ7_uNCqjQak-6kyb4", "")
-CHAT_ID = os.environ.get("7926748519", "")
+BOT_TOKEN = os.environ.get("9088038999:AAHJE8rbr--Ho8YTqQQ7_uNCqjQak-6kyb4")
+CHAT_ID = os.environ.get("7926748519")
 TARGET_URL = "https://link999.win/FV5pj"
 
 HEADERS = {
