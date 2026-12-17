@@ -1,8 +1,7 @@
 import os, re, requests
 
-BOT_TOKEN = os.environ.get("9088038999:AAEPTPECHSngFAIoFHNpkqDrg6O6zymRZiE
-", "").strip()
-CHAT_ID = os.environ.get("7926748519", "").strip()
+BOT_TOKEN = "9088038999:AAEPTPECHSngFAIoFHNpkqDrg6O6zymRZiE"
+CHAT_ID = "7926748519"
 TARGET_URL = "https://link999.win/FV5pj"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"}
 
