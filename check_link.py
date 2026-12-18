@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -14,8 +15,8 @@ import requests
 # ============================================================
 # 1. CẤU HÌNH
 # ============================================================
-BOT_TOKEN = "9088038999:AAEPTPECHSngFAIoFHNpkqDrg6O6zymRZiE"
-CHAT_ID = "7926748519"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9088038999:AAEPTPECHSngFAIoFHNpkqDrg6O6zymRZiE")
+CHAT_ID = os.getenv("CHAT_ID", "7926748519")
 
 API_BASE = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/")
 SCAN_PERIOD = max(30, int(os.getenv("SCAN_PERIOD", "120")))
@@ -30,17 +31,20 @@ DEFAULT_LINKS = ["https://link999.win/FV5pj"]
 HTTP_TIMEOUT = 5
 MAX_MESSAGE = 3800
 
-UA = ("Mozilla/5.0 (Linux; Android 13; SM-A536E) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+UA = (
+    "Mozilla/5.0 (Linux; Android 13; SM-A536E) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+)
 
 START_TS = time.time()
 _lock = threading.RLock()
+STOP_EVENT = threading.Event()
 
 STATS = {"scans": 0, "last_scan": 0, "found_total": 0, "errors": 0}
 
 KEY_MAIN = {
     "keyboard": [
-    [
+        [
             {"text": "🔍 Check ngay"},
             {"text": "🏓 Ping"},
         ],
@@ -51,6 +55,7 @@ KEY_MAIN = {
     ],
     "resize_keyboard": True,
 }
+
 
 # ============================================================
 # 2. TIỆN ÍCH
@@ -87,7 +92,7 @@ def human_time(sec):
 
 def cut(text, limit=MAX_MESSAGE):
     text = text or ""
-    return text if len(text) <= limit else text[:limit - 20] + "\n…(đã cắt bớt)"
+    return text if len(text) <= limit else text[: limit - 20] + "\n…(đã cắt bớt)"
 
 
 def norm_url(u):
@@ -111,6 +116,11 @@ def host_of(u):
 def is_target(u):
     h = host_of(u)
     return TARGET_KEYWORD.lower() in h or TARGET_KEYWORD.lower() in str(u).lower()
+
+
+def _handle_sigterm(signum, frame):
+    log(f"Nhận tín hiệu {signum}, đang lưu trạng thái và thoát gọn...")
+    STOP_EVENT.set()
 
 
 # ============================================================
@@ -207,15 +217,17 @@ def del_link(key):
 # 4. TRẠNG THÁI ĐÃ THÔNG BÁO
 # ============================================================
 def load_state():
-    st = load_json(STATE_FILE, {})
-    if not isinstance(st, dict):
-        st = {}
-    st.setdefault("notified", {})
-    return st
+    with _lock:
+        st = load_json(STATE_FILE, {})
+        if not isinstance(st, dict):
+            st = {}
+        st.setdefault("notified", {})
+        return st
 
 
 def save_state(st):
-    save_json(STATE_FILE, st)
+    with _lock:
+        save_json(STATE_FILE, st)
 
 
 # ============================================================
@@ -257,11 +269,16 @@ def get_updates(offset=None, timeout=25):
 # ============================================================
 RE_META = re.compile(
     r'<meta[^>]+http-equiv\s*=\s*["\']?refresh["\']?[^>]*content\s*=\s*["\']([^"\']+)["\']',
-    re.I)
+    re.I,
+)
 RE_META2 = re.compile(
     r'<meta[^>]+content\s*=\s*["\']([^"\']*url\s*=[^"\']+)["\'][^>]*http-equiv\s*=\s*["\']?refresh',
-    re.I)
-RE_LOCATION = re.compile(r'(?:location\s*\.\s*(?:href|replace|assign)\s*[=(]|window\.open\s*\()\s*["\']([^"\']+)', re.I)
+    re.I,
+)
+RE_LOCATION = re.compile(
+    r'(?:location\s*\.\s*(?:href|replace|assign)\s*[=(]|window\.open\s*\()\s*["\']([^"\']+)',
+    re.I,
+)
 RE_RAW_URL = re.compile(r'https?:(?:\\?/){2}[^\s"\'<>()\\]+', re.I)
 RE_JS_URL = re.compile(r'["\'](https?:\\?/[^"\']{6,300})["\']', re.I)
 
@@ -273,8 +290,10 @@ def urls_from_query(url):
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
     except Exception:
         return out
-    keys = ("url", "u", "link", "redirect", "redirect_url", "next", "goto",
-            "target", "dest", "destination", "return", "r", "to", "continue")
+    keys = (
+        "url", "u", "link", "redirect", "redirect_url", "next", "goto",
+        "target", "dest", "destination", "return", "r", "to", "continue",
+    )
     for k, vals in qs.items():
         for v in vals:
             v = norm_url(urllib.parse.unquote(v))
@@ -299,7 +318,6 @@ def candidates_from(resp, body):
             raw.append(mm.group(1))
     for m in RE_LOCATION.findall(text):
         raw.append(m)
-    # URL bị escape \/ hoặc trong chuỗi JS
     for m in RE_RAW_URL.findall(text):
         raw.append(m)
     for m in RE_JS_URL.findall(text):
@@ -365,8 +383,16 @@ def scan_url(url):
     Trả về dict: {url, ok, status, final, found:[...], tokens:{}, error, tried:[]}
     Session riêng cho mỗi lần quét, đóng trong finally.
     """
-    result = {"url": url, "ok": False, "status": 0, "final": "", "found": [],
-              "tokens": {}, "error": "", "tried": []}
+    result = {
+        "url": url,
+        "ok": False,
+        "status": 0,
+        "final": "",
+        "found": [],
+        "tokens": {},
+        "error": "",
+        "tried": [],
+    }
     sess = requests.Session()
     try:
         sess.headers.update({
@@ -388,7 +414,6 @@ def scan_url(url):
         cands = candidates_from(resp, body)
         result["tried"] = cands[:40]
         found = [u for u in cands if is_target(u)]
-        # khử trùng, giữ thứ tự
         seen, out = set(), []
         for u in found:
             if u not in seen:
@@ -419,15 +444,19 @@ def scan_all():
     links = load_links()
     results = []
     for u in links:
+        if STOP_EVENT.is_set():
+            break
         r = scan_url(u)
         results.append(r)
-        STATS["scans"] += 1
-        if r["found"]:
-            STATS["found_total"] += len(r["found"])
-        if r["error"]:
-            STATS["errors"] += 1
-        time.sleep(1.0)
-    STATS["last_scan"] = now_ts()
+        with _lock:
+            STATS["scans"] += 1
+            if r["found"]:
+                STATS["found_total"] += len(r["found"])
+            if r["error"]:
+                STATS["errors"] += 1
+        STOP_EVENT.wait(1.0)
+    with _lock:
+        STATS["last_scan"] = now_ts()
     return results
 
 
@@ -485,7 +514,7 @@ def notify_new_findings(results):
         msg.append(f"🕒 {fmt_ts(now_ts())}")
         send("\n".join(msg), kb=KEY_MAIN)
         log("Đã thông báo", len(new), "link mới từ", r["url"])
-        time.sleep(1.0)
+        STOP_EVENT.wait(1.0)
     if changed:
         st["notified"] = notified
         save_state(st)
@@ -518,16 +547,22 @@ def stats_text():
     except Exception:
         disk = "không đọc được"
 
+    with _lock:
+        scans = STATS["scans"]
+        last_scan = STATS["last_scan"]
+        found_total = STATS["found_total"]
+        errors = STATS["errors"]
+
     return cut("\n".join([
         "📊 Thống kê bot",
         "",
         f"⏱ Uptime: {human_time(up)}",
-        f"🔁 Tổng lượt quét: {STATS['scans']}",
-        f"🕒 Quét gần nhất: {fmt_ts(STATS['last_scan'])}",
+        f"🔁 Tổng lượt quét: {scans}",
+        f"🕒 Quét gần nhất: {fmt_ts(last_scan)}",
         f"🔗 Đang theo dõi: {len(links)} link",
         f"⏳ Chu kỳ quét: {SCAN_PERIOD}s",
-        f"✅ Tổng link đích đã thấy: {STATS['found_total']}",
-        f"⚠️ Lỗi request: {STATS['errors']}",
+        f"✅ Tổng link đích đã thấy: {found_total}",
+        f"⚠️ Lỗi request: {errors}",
         f"🧠 RAM: {mem_str}",
         f"💾 Ổ đĩa: {disk}",
         f"🎯 Từ khoá: {TARGET_KEYWORD}",
@@ -558,7 +593,8 @@ HELP = """🤖 Bot giám sát link
 /help – trợ giúp
 
 Chu kỳ quét nền: {period}s. Chỉ nhắn khi có link {target} MỚI.""".format(
-    period=SCAN_PERIOD, target=TARGET_KEYWORD)
+    period=SCAN_PERIOD, target=TARGET_KEYWORD
+)
 
 
 def handle_text(text, chat_id):
@@ -585,7 +621,7 @@ def handle_text(text, chat_id):
         send(stats_text(), chat_id, KEY_MAIN)
         return
 
-    if low in ("/check", "check", "🔍 check link", "check link", "/checknow"):
+    if low in ("/check", "check", "🔍 check link", "check link", "🔍 check ngay", "/checknow"):
         send("⏳ Đang quét " + str(len(load_links())) + " link…", chat_id)
         results = scan_all()
         send(report(results), chat_id, KEY_MAIN)
@@ -622,42 +658,58 @@ def handle_text(text, chat_id):
 # ============================================================
 def background_watcher():
     log(f"Watcher bắt đầu, chu kỳ {SCAN_PERIOD}s")
-    while True:
+    while not STOP_EVENT.is_set():
         try:
             results = scan_all()
-            log(f"Quét xong {len(results)} link, "
-                f"{sum(1 for r in results if r['found'])} link có đích")
+            if STOP_EVENT.is_set():
+                break
+            log(
+                f"Quét xong {len(results)} link, "
+                f"{sum(1 for r in results if r['found'])} link có đích"
+            )
             notify_new_findings(results)
         except Exception as e:
             log("Watcher lỗi:", e)
-            STATS["errors"] += 1
-        time.sleep(SCAN_PERIOD)
+            with _lock:
+                STATS["errors"] += 1
+        STOP_EVENT.wait(SCAN_PERIOD)
 
 
 # ============================================================
 # 11. MAIN
 # ============================================================
 def main():
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    signal.signal(signal.SIGINT, _handle_sigterm)
+
     if not os.path.exists(LINKS_FILE):
         save_links(DEFAULT_LINKS)
         log("Đã tạo links.json với link mặc định")
+    if not os.path.exists(STATE_FILE):
+        save_state({"notified": {}})
+        log("Đã tạo state.json")
+
+    log("LINKS_FILE =", LINKS_FILE)
+    log("STATE_FILE =", STATE_FILE)
 
     me = tg("getMe", {})
     if not me.get("ok"):
-        log("CẢNH BÁO: getMe thất bại —", me.get("description"),
-            "| kiểm tra BOT_TOKEN")
+        log("CẢNH BÁO: getMe thất bại —", me.get("description"), "| kiểm tra BOT_TOKEN")
 
-    send(f"🤖 Bot online\nChu kỳ quét: {SCAN_PERIOD}s · Đang theo dõi "
-         f"{len(load_links())} link\nTừ khoá: {TARGET_KEYWORD}", kb=KEY_MAIN)
+    send(
+        f"🤖 Bot online\nChu kỳ quét: {SCAN_PERIOD}s · Đang theo dõi "
+        f"{len(load_links())} link\nTừ khoá: {TARGET_KEYWORD}",
+        kb=KEY_MAIN,
+    )
 
     threading.Thread(target=background_watcher, daemon=True).start()
 
     offset = None
-    while True:
+    while not STOP_EVENT.is_set():
         try:
-            res = get_updates(offset)
+            res = get_updates(offset, timeout=15)
             if not res.get("ok"):
-                time.sleep(5)
+                STOP_EVENT.wait(5)
                 continue
             for upd in res.get("result", []):
                 offset = upd["update_id"] + 1
@@ -672,10 +724,14 @@ def main():
                 handle_text(text, chat_id)
         except KeyboardInterrupt:
             log("Dừng theo yêu cầu")
-            return
+            STOP_EVENT.set()
+            break
         except Exception as e:
             log("Polling lỗi:", e)
-            time.sleep(5)
+            STOP_EVENT.wait(5)
+
+    save_state(load_state())
+    log("Đã thoát gọn.")
 
 
 if __name__ == "__main__":
