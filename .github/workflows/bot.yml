@@ -1,0 +1,32 @@
+name: bot-live
+on:
+  workflow_dispatch:
+  schedule: [{cron: "0 */6 * * *"}]
+concurrency: {group: bot-live, cancel-in-progress: false}
+permissions:
+  contents: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install --no-cache-dir requests
+      - env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          SCAN_PERIOD: "120"
+          TARGET_KEYWORD: "linkhuongdan.online"
+        run: timeout --signal=TERM 21000 python3 bot_live.py
+      - if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f links.json state.json 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: persist links & state [skip ci]"
+            git pull --rebase --autostash origin HEAD || true
+            git push
+          fi
